@@ -77,6 +77,9 @@ class AndroidTvRemoteV2Client(
         /** TVs drop short voice payloads, so the last chunk is padded with silence to a full one. */
         private const val VOICE_CHUNK_MIN_BYTES = 20 * 1024
         private const val VOICE_BEGIN_TIMEOUT_MS = 2500L
+        private const val VOICE_ENABLE_TIMEOUT_MS = 5000L
+        /** Time for the TV to set up its remote microphone after the session starts. */
+        private const val VOICE_SETTLE_MS = 300L
 
         // The TV acknowledges each text edit with a new field counter. Edits sent before that
         // carry a stale counter and get mangled, so they're queued until the ack (or a timeout).
@@ -118,6 +121,15 @@ class AndroidTvRemoteV2Client(
     private var hasImeCounter = false
     private var hasFieldCounter = false
     private var activeFeatures = CLIENT_FEATURES
+    private var tvFeatures = 0
+
+    // Asking for voice makes the TV register a remote microphone, which rebuilds its audio routing
+    // and makes whatever is playing stutter. So sessions start without it, and the first mic tap
+    // reopens the session with voice on (see enableVoice).
+    @Volatile
+    private var wantVoice = false
+    @Volatile
+    private var sessionStarted: CompletableDeferred<Unit>? = null
 
     private val _imeField = MutableStateFlow<ImeField?>(null)
     override val imeField: StateFlow<ImeField?> = _imeField.asStateFlow()
@@ -148,6 +160,7 @@ class AndroidTvRemoteV2Client(
     override suspend fun connect(host: String) {
         activeHost = host
         disconnect()
+        wantVoice = false
 
         sessionJob = scope.launch(Dispatchers.IO) {
             connectInternal(host)
@@ -163,9 +176,10 @@ class AndroidTvRemoteV2Client(
         }
     }
 
-    private suspend fun connectInternal(host: String) {
+    /** [quiet] keeps the current status while reopening a live session; failures still show. */
+    private suspend fun connectInternal(host: String, quiet: Boolean = false) {
         val gen = sessionGen
-        _status.value = ConnectionStatus.Connecting("Connecting to $host:$DEFAULT_REMOTE_PORT...")
+        if (!quiet) _status.value = ConnectionStatus.Connecting("Connecting to $host:$DEFAULT_REMOTE_PORT...")
 
         try {
             val sslContext = KeyManagerHelper.getOrCreateSslContext(context, CLIENT_NAME)
@@ -213,7 +227,7 @@ class AndroidTvRemoteV2Client(
                 }
             }
 
-            _status.value = ConnectionStatus.Connecting("Configuring session...")
+            if (!quiet) _status.value = ConnectionStatus.Connecting("Configuring session...")
             readRemoteLoop(inputStream, gen)
 
         } catch (e: Exception) {
@@ -403,8 +417,9 @@ class AndroidTvRemoteV2Client(
             when {
                 msg.hasRemoteConfigure() -> {
                     // Reply with the features both sides support.
-                    val tvFeatures = msg.remoteConfigure.code1
-                    activeFeatures = if (tvFeatures != 0) CLIENT_FEATURES and tvFeatures else CLIENT_FEATURES
+                    tvFeatures = msg.remoteConfigure.code1
+                    val wanted = if (wantVoice) CLIENT_FEATURES else CLIENT_FEATURES and FEATURE_VOICE.inv()
+                    activeFeatures = if (tvFeatures != 0) wanted and tvFeatures else wanted
                     Log.i(TAG, "TV features=$tvFeatures, active=$activeFeatures")
                     val reply = RemoteMessage.newBuilder().apply {
                         remoteConfigure = RemoteConfigure.newBuilder().apply {
@@ -436,6 +451,7 @@ class AndroidTvRemoteV2Client(
 
                 msg.hasRemoteStart() -> {
                     _status.value = ConnectionStatus.Connected(activeHost, activeDeviceName)
+                    sessionStarted?.complete(Unit)
                     Log.i(TAG, "Android TV Remote Session active! Connected to $activeDeviceName ($activeHost)")
                 }
 
@@ -680,10 +696,35 @@ class AndroidTvRemoteV2Client(
     }
 
     override val supportsVoice: Boolean
-        get() = activeFeatures and FEATURE_VOICE != 0
+        get() = tvFeatures == 0 || tvFeatures and FEATURE_VOICE != 0
+
+    /** Reopens the session with voice on, if it isn't already. Stays on until the next [connect]. */
+    private suspend fun enableVoice(): Boolean {
+        if (activeFeatures and FEATURE_VOICE != 0) return true
+        if (!supportsVoice) return false
+
+        Log.i(TAG, "Reopening the session with voice")
+        val started = CompletableDeferred<Unit>()
+        sessionStarted = started
+        wantVoice = true
+        closeSession()
+        _imeField.value = null
+        clearImeQueue()
+        sessionJob = scope.launch(Dispatchers.IO) {
+            connectInternal(activeHost, quiet = true)
+        }
+        val ready = withTimeoutOrNull(VOICE_ENABLE_TIMEOUT_MS) { started.await() } != null
+        sessionStarted = null
+        if (ready) delay(VOICE_SETTLE_MS)
+        return ready && _status.value is ConnectionStatus.Connected
+    }
 
     override suspend fun startVoice(): Int? {
         if (_status.value !is ConnectionStatus.Connected || voiceSessionId != null) return null
+        if (!enableVoice()) {
+            Log.w(TAG, "Couldn't turn on voice")
+            return null
+        }
         val pending = CompletableDeferred<Int>()
         voiceBegin = pending
         // KEYCODE_SEARCH asks the TV to open a voice session; it answers with remote_voice_begin.
@@ -757,6 +798,11 @@ class AndroidTvRemoteV2Client(
     }
 
     override fun disconnect() {
+        closeSession()
+        _status.value = ConnectionStatus.Disconnected
+    }
+
+    private fun closeSession() {
         sessionGen++
         sessionJob?.cancel()
         sessionJob = null
@@ -772,7 +818,5 @@ class AndroidTvRemoteV2Client(
         } catch (_: Exception) {}
         remoteSocket = null
         remoteOut = null
-
-        _status.value = ConnectionStatus.Disconnected
     }
 }
